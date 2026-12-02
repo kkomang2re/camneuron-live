@@ -1,6 +1,7 @@
 // 위젯 시계 감기 스크립트(app/src/main/assets/widget_time.js)를 실제 Chromium에서 시험한다.
 // 후원 위젯이 다음 후원으로 넘어가는 여러 방식을 흉내 낸 페이지를 만들고, 넘기기가 지금 것만 넘기고 다음 것의 시간은
-// 거의 깎지 않는지 본다. 넘기지 않을 때 타이머·시계가 원래대로 도는지도 본다.
+// 거의 깎지 않는지 본다. 넘기지 않을 때 타이머·시계가 원래대로 도는지도 본다. 화면 갱신(requestAnimationFrame) 신호가
+// 오지 않을 때도 페이지가 멈추지 않는지 본다.
 //   node tools/widget-skip-test/time-test.js app/src/main/assets/widget_time.js     (playwright가 깔려 있어야 한다)
 const { chromium } = require('playwright');
 const http = require('http');
@@ -270,6 +271,52 @@ window.addEventListener('message', function (e) {
     check('Date still behaves like Date', r.date[0] === true && r.date[1] === 2020 && r.date[2] === 3 && r.date[3] === 'string' && r.date[4] === 1577836800000 && r.date[5] === 1577836800000 && r.date[6] === true && r.date[7] === '"1970-01-01T00:00:00.000Z"' && r.date[8] === 1620172800000 && r.date[9] === '[object Date]' && r.date[10] === 6, JSON.stringify(r.date));
     const idle = await page.evaluate(() => window.__camneuronTime.skip());
     check('nothing to skip on an empty widget', idle === 'idle', idle);
+    await page.close();
+  }
+
+  // --- 화면 갱신(requestAnimationFrame): 신호가 제때 오면 원래와 같다
+  {
+    const page = await browser.newPage();
+    await page.goto(base + 'plain');
+    await page.evaluate(script);
+    const r = await page.evaluate(() => new Promise(resolve => {
+      const out = { order: [], times: [], frames: 0, nestedLater: null };
+      requestAnimationFrame(t => { out.order.push('a'); out.times.push(t); requestAnimationFrame(t2 => { out.nestedLater = t2 > t; }); });
+      requestAnimationFrame(t => { out.order.push('b'); out.times.push(t); });
+      const cancelled = requestAnimationFrame(() => out.order.push('never'));
+      cancelAnimationFrame(cancelled);
+      const t0 = performance.now();
+      (function loop() { out.frames++; if (performance.now() - t0 < 500) requestAnimationFrame(loop); })();
+      setTimeout(() => { out.stalls = window.__camneuronTime.frameStalls(); resolve(out); }, 700);
+    }));
+    check('frames: callbacks run once, in order, with one time; cancelled ones do not', r.order.join() === 'a,b' && r.times[0] === r.times[1], JSON.stringify(r.order));
+    check('frames: a callback asked for during a frame runs in the next frame', r.nestedLater === true);
+    check(`frames: a loop runs at the display rate (${r.frames} frames in 0.5 s), no fallbacks`, r.frames > 20 && r.stalls === 0, 'fallbacks ' + r.stalls);
+    await page.close();
+  }
+
+  // --- 화면 갱신 신호가 오지 않을 때 (화면 밖에서 그려지는 위젯): 타이머로 대신 불러 페이지가 멈추지 않는다
+  {
+    const page = await browser.newPage();
+    await page.goto(base + 'plain');
+    await page.evaluate(() => {
+      window.pendingNative = 0;
+      window.requestAnimationFrame = function () { window.pendingNative++; return window.pendingNative; }; // 신호가 영영 오지 않는다
+      window.cancelAnimationFrame = function () { window.pendingNative--; };
+    });
+    await page.evaluate(script);
+    const r = await page.evaluate(() => new Promise(resolve => {
+      // 뚜봇 룰렛처럼: 화면 갱신마다 대기열을 보고, 들어온 것이 있으면 보인다
+      const queue = []; const shown = []; let frames = 0;
+      (function poll() { frames++; const next = queue.shift(); if (next) shown.push(next); requestAnimationFrame(poll); })();
+      setTimeout(() => queue.push('roulette'), 300);
+      const cancelled = requestAnimationFrame(() => shown.push('never'));
+      cancelAnimationFrame(cancelled);
+      setTimeout(() => resolve({ shown, frames, stalls: window.__camneuronTime.frameStalls(), pendingNative: window.pendingNative }), 1000);
+    }));
+    check('frames without a display signal: a polling page still shows what arrives', r.shown.join() === 'roulette', JSON.stringify(r.shown));
+    check(`frames without a display signal: about 10 frames a second (${r.frames} in 1 s)`, r.frames >= 7 && r.frames <= 13);
+    check('frames without a display signal: the unanswered requests are dropped, not piled up', r.pendingNative <= 1, 'pending ' + r.pendingNative);
     await page.close();
   }
 

@@ -9,6 +9,9 @@
 // 않지만, 그때도 방송 화면에서는 바로 사라지고 서버가 다음 후원을 보내면 다시 보인다.
 //
 // 이 스크립트를 넣기 전에 페이지가 건 타이머(연결 유지 등)는 건드리지 않는다. 후원이 올 때 거는 타이머만 감싸진다.
+//
+// 화면 갱신(requestAnimationFrame)도 지킨다: 위젯은 화면 밖에서 그려지므로 브라우저가 화면 갱신 신호를 보내지 않을 수 있다.
+// 그러면 화면 갱신마다 할 일을 확인하는 페이지(뚜봇 룰렛 등)는 아무것도 보이지 않는다. 신호가 늦으면 타이머로 대신 부른다.
 (function () {
   if (window.__camneuronTime) return;
 
@@ -17,6 +20,7 @@
   var nativeClearInterval = window.clearInterval.bind(window);
   var NativeDate = window.Date;
   var nativeRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+  var nativeCancelRaf = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
   var perf = window.performance;
   var nativePerfNow = perf && perf.now ? perf.now.bind(perf) : null;
 
@@ -117,9 +121,48 @@
   if (nativePerfNow) {
     try { perf.now = function () { return nativePerfNow() + offset; }; } catch (e) {}
   }
+  // 화면 갱신. 이번 갱신에 부를 것들을 모아 두고, 브라우저의 갱신 신호가 오면 한꺼번에 부른다 (브라우저와 같게: 같은 시각을
+  // 넘기고, 부르는 동안 새로 건 것은 다음 갱신에 부른다). 신호가 [FRAME_FALLBACK_MS] 안에 오지 않으면 타이머로 대신 부른다.
+  // 신호가 제때 오면 원래와 같다.
+  var FRAME_FALLBACK_MS = 100;
+  var frameQueue = []; // { id, callback }
+  var nextFrameId = 1000000000; // 브라우저가 주는 번호와 겹치지 않게
+  var nativeFrame = 0;
+  var frameTimer = null;
+  var frameStalls = 0; // 신호가 오지 않아 타이머로 부른 횟수
+
+  function flushFrames(time) {
+    if (nativeFrame && nativeCancelRaf) nativeCancelRaf(nativeFrame);
+    nativeFrame = 0;
+    if (frameTimer !== null) { nativeClearTimeout(frameTimer); frameTimer = null; }
+    var list = frameQueue;
+    frameQueue = [];
+    for (var i = 0; i < list.length; i++) {
+      try {
+        list[i].callback(time + offset);
+      } catch (e) {
+        nativeSetTimeout(function () { throw e; }, 0);
+      }
+    }
+  }
+
+  function frameNow() { return nativePerfNow ? nativePerfNow() : NativeDate.now(); }
+
   if (nativeRaf) {
     window.requestAnimationFrame = function (callback) {
-      return nativeRaf(function (time) { callback(time + offset); });
+      var id = nextFrameId++;
+      frameQueue.push({ id: id, callback: callback });
+      if (!nativeFrame) nativeFrame = nativeRaf(function (time) { nativeFrame = 0; flushFrames(time); });
+      if (frameTimer === null) {
+        frameTimer = nativeSetTimeout(function () { frameTimer = null; frameStalls++; flushFrames(frameNow()); }, FRAME_FALLBACK_MS);
+      }
+      return id;
+    };
+    window.cancelAnimationFrame = function (id) {
+      for (var i = 0; i < frameQueue.length; i++) {
+        if (frameQueue[i].id === id) { frameQueue.splice(i, 1); return; }
+      }
+      if (nativeCancelRaf) nativeCancelRaf(id); // 감싸기 전에 건 것
     };
   }
 
@@ -630,6 +673,7 @@
     offset: function () { return offset; },
     pending: function () { var n = 0; for (var id in timers) n++; return n; },
     skipping: function () { return skipping !== null; },
-    hidden: function () { return hidden !== null; }
+    hidden: function () { return hidden !== null; },
+    frameStalls: function () { return frameStalls; }
   };
 })();
